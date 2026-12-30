@@ -1,0 +1,77 @@
+#!/bin/bash
+# hinglish                 speak, press Enter, get text (also copied)
+# hinglish note.m4a        turn a recording into text
+# hinglish claude [args]   speak, check the text, send it to Claude Code
+# hinglish words           edit your list of names and technical words
+set -euo pipefail
+H="$HOME/.hinglish"
+TMP=$(mktemp -d); REC=""
+trap '[ -z "$REC" ] || kill "$REC" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+
+to_text() {
+  ffmpeg -nostdin -loglevel error -i "$1" -ar 16000 -ac 1 -f f32le - |
+    "$H/bin/hinglish-asr" "$H/models/hi-mr-ur.tzf" "$H/models/silero_vad.onnx" "$H/words.txt"
+}
+
+record() {
+  rm -f "$TMP/rec.wav"
+  if [ -n "${HINGLISH_INPUT:-}" ]; then
+    # shellcheck disable=SC2086
+    ffmpeg -nostdin -loglevel error -y $HINGLISH_INPUT -ar 16000 -ac 1 "$TMP/rec.wav" 2>"$TMP/err" &
+  else
+    ffmpeg -nostdin -loglevel error -y -f avfoundation -i ":default" -ar 16000 -ac 1 "$TMP/rec.wav" 2>"$TMP/err" &
+  fi
+  REC=$!
+  printf '● Speak now. Press Enter when you are done. ' >&2
+  read -r _ < "${HINGLISH_TTY:-/dev/tty}"
+  kill -TERM "$REC" 2>/dev/null || true
+  wait "$REC" 2>/dev/null || true
+  REC=""
+  if [ ! -s "$TMP/rec.wav" ]; then
+    cat "$TMP/err" >&2
+    echo "Nothing was recorded. Allow your terminal app in System Settings > Privacy & Security > Microphone, then reopen it." >&2
+    exit 1
+  fi
+}
+
+copy() { if command -v pbcopy >/dev/null; then printf '%s' "$1" | LC_CTYPE=UTF-8 pbcopy; fi; }
+
+speak() {
+  record
+  TEXT=$(to_text "$TMP/rec.wav")
+  if [ -z "$TEXT" ]; then
+    echo "No speech heard. Check the microphone in System Settings > Sound > Input, and that your terminal app may use it." >&2
+    exit 1
+  fi
+}
+
+case "${1:-}" in
+  -h|--help) sed -n '2,5s/^# //p' "$0" ;;
+  words) "${EDITOR:-nano}" "$H/words.txt" ;;
+  claude)
+    shift
+    command -v claude >/dev/null || { echo "Claude Code is not installed or not on your PATH." >&2; exit 1; }
+    while :; do
+      speak
+      printf '\n%s\n\nEnter = send to Claude, r = record again, q = cancel: ' "$TEXT" >&2
+      read -r a < "${HINGLISH_TTY:-/dev/tty}"
+      case "$a" in
+        "") rm -rf "$TMP"; exec claude "$@" "$TEXT" ;;
+        r|R) ;;
+        *) echo "Cancelled." >&2; exit 0 ;;
+      esac
+    done ;;
+  "") speak; copy "$TEXT"; printf '%s\n' "$TEXT" ;;
+  *)
+    for f in "$@"; do
+      [ -f "$f" ] || { echo "No such file: $f" >&2; exit 1; }
+    done
+    ALL=""
+    for f in "$@"; do
+      TEXT=$(to_text "$f")
+      printf '%s\n' "$TEXT"
+      ALL="$ALL$TEXT
+"
+    done
+    copy "$ALL" ;;
+esac
